@@ -11,6 +11,11 @@ updates:
       semver-patch-days: 7
     labels:
       - 'dependencies'
+    groups:
+      gradle-minor-patch:
+        update-types:
+          - 'minor'
+          - 'patch'
     ignore:
       # The following need minSdk 24; the library supports minSdk 23. Raising
       # minSdk is breaking for consumers: revisit at next breaking release.
@@ -32,3 +37,8 @@ updates:
       default-days: 7
     labels:
       - 'dependencies'
+    groups:
+      github-actions-minor-patch:
+        update-types:
+          - 'minor'
+          - 'patch'
