@@ -1,5 +1,5 @@
 [versions]
-kotlin = "2.4.21"
+kotlin = "2.5.0"
 android-gradle-plugin = "9.5.3"
 google-services = "4.6.0"
 maven-publish-plugin = "0.34.0"
