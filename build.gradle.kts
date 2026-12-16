@@ -43,10 +43,7 @@ fun Lint.applyCommonPolicy() {
         "IconExpectedSize",
         "InvalidPackage", // Firestore uses GRPC which makes lint mad
         "NewerVersionAvailable", "GradleDependency", // For reproducible builds
-        "SelectableText", "SyntheticAccessor", // We almost never care about this
-        // AGP 9.5 lint rejects the lint.jar bundled in older AndroidX artifacts (lifecycle-runtime
-        // 2.3.1 via :database). Those library checks are skipped either way.
-        "ObsoleteLintCustomCheck"
+        "SelectableText", "SyntheticAccessor" // We almost never care about this
     )
 
     checkAllWarnings = true
