@@ -36,6 +36,16 @@ android {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
     }
+
+    lint {
+        // Module specific
+        disable += mutableSetOf(
+            // AGP 9.5 lint rejects the lint.jar bundled in lifecycle-runtime 2.3.1. Those
+            // library checks are skipped either way. Kept out of the shared policy so :auth
+            // and :internal:lintchecks still report their own obsolete custom checks.
+            "ObsoleteLintCustomCheck"
+        )
+    }
 }
 
 dependencies {
