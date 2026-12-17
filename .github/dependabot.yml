@@ -28,6 +28,14 @@ updates:
       # (compileSdk 37 shipped as a breaking change): revisit at next breaking release.
       - dependency-name: 'androidx.compose:compose-bom'
         versions: ['>= 2026.11.00']
+      # Kotlin 2.5 makes the published modules carry 2.5 metadata and depend on kotlin-stdlib 2.5,
+      # so consumers would need a Kotlin 2.4+ compiler (2.4.x only needs 2.3+). Raising the
+      # consumer Kotlin floor is breaking: revisit at next breaking release.
+      # Two patterns so kotlinx (coroutines, serialization) still updates.
+      - dependency-name: 'org.jetbrains.kotlin:*'
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
+      - dependency-name: 'org.jetbrains.kotlin.*'
+        update-types: ['version-update:semver-major', 'version-update:semver-minor']
 
   - package-ecosystem: 'github-actions'
     directory: '/'
