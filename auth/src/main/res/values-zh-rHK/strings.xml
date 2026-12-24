@@ -26,7 +26,7 @@
     <string name="fui_sign_in_default">登入</string>
     <string name="fui_continue">繼續</string>
     <string name="fui_tos_and_pp">選擇繼續即表示您同意接受我們的《%1$s》和《%2$s》。</string>
-    <string name="fui_no_internet" translation_descripition="User message shown when sign-in is attempted while offline.">網路發生錯誤，請檢查您的網際網路連線。</string>
+    <string name="fui_no_internet" translation_descripition="User message shown when sign-in is attempted while offline.">網絡發生錯誤，請檢查您的互聯網連線。</string>
     <string name="fui_idp_name_google">Google</string>
     <string name="fui_idp_name_facebook">Facebook</string>
     <string name="fui_idp_name_twitter">Twitter</string>
@@ -69,7 +69,7 @@
     <plurals name="fui_error_weak_password"> <item quantity="one">密碼安全強度不足。請使用至少 %1$d 個字元並混用字母和數字</item> <item quantity="other">密碼安全強度不足。請使用至少 %1$d 個字元並混用字母和數字</item> </plurals>
     <string name="fui_email_account_creation_error">電子郵件帳戶註冊失敗</string>
     <string name="fui_terms_of_service">服務條款</string>
-    <string name="fui_privacy_policy">隱私權政策</string>
+    <string name="fui_privacy_policy">私隱政策</string>
     <string name="fui_welcome_back_idp_header">您已經有帳戶</string>
     <string name="fui_welcome_back_email_header">歡迎回來！</string>
     <string name="fui_welcome_back_email_link_header">您已經有帳戶了\n</string>
@@ -86,7 +86,7 @@
     <string name="fui_email_link_header">已送出登入電子郵件\n</string>
     <string name="fui_email_link_email_sent">系統已將內含額外操作說明的登入電子郵件傳送至 %1$s。請查看您的電子郵件以完成登入程序。</string>
     <string name="fui_email_link_trouble_getting_email_header">沒收到電子郵件嗎？</string>
-    <string name="fui_email_link_trouble_getting_possible_fixes">請試試下列常用的解決方式：\n\u2022檢查該封電子郵件是否被標示為垃圾郵件或已遭系統篩除。\n\u2022檢查您的網際網路連線狀態。\n\u2022檢查電子郵件地址是否拼寫錯誤。\n\u2022確認收件匣的儲存空間是否足夠，或檢查其他與收件匣設定相關的問題。\n</string>
+    <string name="fui_email_link_trouble_getting_possible_fixes">請試試下列常用的解決方式：\n\u2022檢查該封電子郵件是否被標示為垃圾郵件或已遭系統篩除。\n\u2022檢查您的互聯網連線狀態。\n\u2022檢查電子郵件地址是否拼寫錯誤。\n\u2022確認收件匣的儲存空間是否足夠，或檢查其他與收件匣設定相關的問題。\n</string>
     <string name="fui_email_link_resend">重新傳送</string>
     <string name="fui_email_link_wrong_device_header">偵測到新的裝置或瀏覽器。</string>
     <string name="fui_email_link_wrong_device_message">請透過最初登入時使用的裝置或瀏覽器來開啟連結。</string>
@@ -191,7 +191,7 @@
     <string name="fui_verify_email_instruction">我們已向 %1$s 發送了驗證電郵</string>
 
     <!-- Tooltips -->
-    <string name="fui_mfa_disabled_tooltip" translation_description="Tooltip shown when manage MFA button is disabled because MFA is not enabled">多重身份验证当前已禁用</string>
+    <string name="fui_mfa_disabled_tooltip" translation_description="Tooltip shown when manage MFA button is disabled because MFA is not enabled">多重身份驗證目前已停用</string>
     <string name="fui_error_incorrect_email_or_password" translation_description="Error shown when sign-in fails and email enumeration protection prevents saying whether it was the email or the password that was wrong">電郵地址或密碼不正確</string>
     <string name="fui_error_invalid_verification_id" translation_description="Error shown when the SMS verification session is no longer valid and a new code has to be requested">此驗證程序已失效，請重新要求驗證碼。</string>
     <string name="fui_error_retry_phone_auth" translation_description="Error shown when phone verification did not complete and has to be retried">電話驗證尚未完成，請再試一次。</string>
