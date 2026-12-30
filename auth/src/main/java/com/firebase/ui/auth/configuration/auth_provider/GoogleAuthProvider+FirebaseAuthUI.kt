@@ -1,9 +1,18 @@
 package com.firebase.ui.auth.configuration.auth_provider
 
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.util.Log
+import androidx.activity.compose.LocalActivityResultRegistryOwner
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.credentials.CredentialManager
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.NoCredentialException
@@ -13,14 +22,20 @@ import com.firebase.ui.auth.AuthState
 import com.firebase.ui.auth.configuration.AuthUIConfiguration
 import com.firebase.ui.auth.util.EmailLinkPersistenceManager
 import com.firebase.ui.auth.util.SignInPreferenceManager
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
+import com.google.firebase.auth.AuthCredential
+import com.google.firebase.auth.GoogleAuthProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
 /**
  * Remembers a callback that runs [signInWithGoogle] in the composition's scope.
  *
- * Rebuilt on every recomposition, so it always captures the latest parameters.
+ * The Authorization API fallback can need an account or consent screen. That screen is launched
+ * through a remembered launcher, so its result still arrives, and [completeGoogleAuthorization]
+ * still runs, if the activity is recreated while it is showing.
  */
 @Composable
 internal fun AuthFlowScope.rememberGoogleSignInHandler(
@@ -29,18 +44,53 @@ internal fun AuthFlowScope.rememberGoogleSignInHandler(
     onSignInFailure: (AuthException) -> Unit = {},
 ): () -> Unit {
     val coroutineScope = rememberCoroutineScope()
-    return {
+    // The launcher callback is registered once, so it must not close over stale parameters.
+    val currentScope by rememberUpdatedState(this)
+    val currentContext by rememberUpdatedState(context)
+    val currentProvider by rememberUpdatedState(provider)
+    val currentOnSignInFailure by rememberUpdatedState(onSignInFailure)
+
+    fun launchReporting(block: suspend AuthFlowScope.() -> Unit) {
         coroutineScope.launch {
+            val scope = currentScope
             try {
-                signInWithGoogle(context, provider)
+                scope.block()
             } catch (e: AuthException) {
-                emit(AuthState.Error(e))
-                if (e !is AuthException.AuthCancelledException) onSignInFailure(e)
+                scope.emit(AuthState.Error(e))
+                if (e !is AuthException.AuthCancelledException) currentOnSignInFailure(e)
             } catch (e: Exception) {
-                val authException = AuthException.from(e, config.stringProvider)
-                emit(AuthState.Error(authException))
-                if (authException !is AuthException.AuthCancelledException) onSignInFailure(authException)
+                val authException = AuthException.from(e, scope.config.stringProvider)
+                scope.emit(AuthState.Error(authException))
+                if (authException !is AuthException.AuthCancelledException) currentOnSignInFailure(authException)
             }
+        }
+    }
+
+    // Absent only when the host is not a ComponentActivity; the fallback then reports that
+    // Google sign-in is unavailable rather than crashing every Google sign-in at composition.
+    val authorizationLauncher = if (LocalActivityResultRegistryOwner.current != null) {
+        rememberLauncherForActivityResult(
+            ActivityResultContracts.StartIntentSenderForResult()
+        ) { result ->
+            launchReporting {
+                completeGoogleAuthorization(currentContext, currentProvider, result.data)
+            }
+        }
+    } else {
+        null
+    }
+
+    return {
+        launchReporting {
+            signInWithGoogle(
+                context = currentContext,
+                provider = currentProvider,
+                launchAuthorization = authorizationLauncher?.let { launcher ->
+                    { pendingIntent ->
+                        launcher.launch(IntentSenderRequest.Builder(pendingIntent.intentSender).build())
+                    }
+                },
+            )
         }
     }
 }
@@ -52,6 +102,11 @@ internal fun AuthFlowScope.rememberGoogleSignInHandler(
  * the credential to [signInAndLinkWithCredential], which owns anonymous upgrade and collision
  * handling.
  *
+ * When Credential Manager returns no credential, which also happens when its Google ID provider
+ * is unavailable on the device, falls back to the Authorization API. If that needs the user to
+ * pick an account or consent, it hands the screen to [launchAuthorization] and returns with the
+ * flow still loading; [completeGoogleAuthorization] finishes it from the screen's result.
+ *
  * Dismissing the Credential Manager sheet is not an error: it emits [AuthState.Cancelled] and
  * returns normally rather than throwing, so the flow stays open on the method picker.
  */
@@ -60,87 +115,164 @@ internal suspend fun AuthFlowScope.signInWithGoogle(
     provider: AuthProvider.Google,
     authorizationProvider: AuthProvider.Google.AuthorizationProvider = AuthProvider.Google.DefaultAuthorizationProvider(),
     credentialManagerProvider: AuthProvider.Google.CredentialManagerProvider = AuthProvider.Google.DefaultCredentialManagerProvider(),
-) {
-    var idTokenFromResult: String? = null
-    try {
-        emit(AuthState.Loading(config.stringProvider.loadingSigningInWithGoogle))
+    launchAuthorization: ((PendingIntent) -> Unit)? = null,
+) = googleSignIn(context, provider) {
+    emit(AuthState.Loading(config.stringProvider.loadingSigningInWithGoogle))
 
-        // Request OAuth scopes if specified (before sign-in)
-        if (provider.scopes.isNotEmpty()) {
-            try {
-                val requestedScopes = provider.scopes.map { Scope(it) }
-                authorizationProvider.authorize(context, requestedScopes)
-            } catch (e: Exception) {
-                // Continue with sign-in even if scope authorization fails
-                val authException = AuthException.from(e, config.stringProvider)
-                emit(AuthState.Error(authException))
-            }
+    // Request OAuth scopes if specified (before sign-in)
+    if (provider.scopes.isNotEmpty()) {
+        try {
+            val requestedScopes = provider.scopes.map { Scope(it) }
+            authorizationProvider.authorize(context, requestedScopes)
+        } catch (e: Exception) {
+            // Continue with sign-in even if scope authorization fails
+            val authException = AuthException.from(e, config.stringProvider)
+            emit(AuthState.Error(authException))
         }
+    }
 
-        // Try with configured filterByAuthorizedAccounts setting
-        // If default (true), fallback to false if no authorized accounts found
-        // See: https://developer.android.com/identity/sign-in/credential-manager-siwg#siwg-button
-        val result = if (provider.filterByAuthorizedAccounts) {
-            // Default behavior: Try authorized accounts first, fallback to all accounts
+    // Try with configured filterByAuthorizedAccounts setting
+    // If default (true), fallback to false if no authorized accounts found
+    // See: https://developer.android.com/identity/sign-in/credential-manager-siwg#siwg-button
+    val credentialManager = this.credentialManagerProvider ?: credentialManagerProvider
+    suspend fun googleCredential(filterByAuthorizedAccounts: Boolean) =
+        credentialManager.getGoogleCredential(
+            context = context,
+            credentialManager = CredentialManager.create(context),
+            serverClientId = provider.serverClientId!!,
+            filterByAuthorizedAccounts = filterByAuthorizedAccounts,
+            autoSelectEnabled = provider.autoSelectEnabled
+        )
+
+    val result = try {
+        if (provider.filterByAuthorizedAccounts) {
             try {
-                (this.credentialManagerProvider ?: credentialManagerProvider).getGoogleCredential(
-                    context = context,
-                    credentialManager = CredentialManager.create(context),
-                    serverClientId = provider.serverClientId!!,
-                    filterByAuthorizedAccounts = true,
-                    autoSelectEnabled = provider.autoSelectEnabled
-                )
+                googleCredential(filterByAuthorizedAccounts = true)
             } catch (e: NoCredentialException) {
                 // No authorized accounts found, try again with all accounts for sign-up flow
                 Log.d("GoogleAuthProvider", "No authorized accounts found, showing all Google accounts for sign-up")
-                try {
-                    (this.credentialManagerProvider ?: credentialManagerProvider).getGoogleCredential(
-                        context = context,
-                        credentialManager = CredentialManager.create(context),
-                        serverClientId = provider.serverClientId!!,
-                        filterByAuthorizedAccounts = false,
-                        autoSelectEnabled = provider.autoSelectEnabled
-                    )
-                } catch (fallbackException: NoCredentialException) {
-                    // Credential Manager doesn't distinguish "no account on device" from
-                    // developer-side misconfiguration, so log the possible causes for
-                    // debugging. Never surfaced to end users: the overwhelming majority
-                    // hitting this genuinely have no account, and Firebase Console
-                    // guidance would just confuse them.
-                    Log.w(
-                        "GoogleAuthProvider",
-                        "No credential returned from Credential Manager after trying both " +
-                            "authorized and all accounts. Possible causes: (1) no Google " +
-                            "account on this device, (2) no Android OAuth client / SHA-1 " +
-                            "registered for this app's package + signing certificate in the " +
-                            "Firebase console, or (3) the Credential Manager Google ID " +
-                            "provider is unavailable on this device.",
-                        fallbackException
-                    )
-                    // No Google accounts available on device at all
-                    throw AuthException.UnknownException(
-                        message = "No Google accounts available.\n\nPlease add a Google account to your device and try again.",
-                        cause = fallbackException
-                    )
-                }
+                googleCredential(filterByAuthorizedAccounts = false)
             }
         } else {
-            // Developer explicitly wants to show all accounts (no fallback needed)
-            (this.credentialManagerProvider ?: credentialManagerProvider).getGoogleCredential(
-                context = context,
-                credentialManager = CredentialManager.create(context),
-                serverClientId = provider.serverClientId!!,
-                filterByAuthorizedAccounts = false,
-                autoSelectEnabled = provider.autoSelectEnabled
-            )
+            googleCredential(filterByAuthorizedAccounts = false)
         }
-        idTokenFromResult = result.idToken
-
-        signInAndLinkWithCredential(
+    } catch (e: NoCredentialException) {
+        // Credential Manager reports "no account on device", a developer-side misconfiguration
+        // and an unavailable Google ID provider identically, so log the possible causes for
+        // debugging and try the Authorization API below.
+        Log.w(
+            "GoogleAuthProvider",
+            "No credential returned from Credential Manager. Possible causes: (1) no Google " +
+                "account on this device, (2) no Android OAuth client / SHA-1 " +
+                "registered for this app's package + signing certificate in the " +
+                "Firebase console, or (3) the Credential Manager Google ID " +
+                "provider is unavailable on this device. Falling back to the " +
+                "Authorization API.",
+            e
+        )
+        null
+    }
+    if (result != null) {
+        return@googleSignIn GoogleTokens(
             credential = result.credential,
-            provider = provider,
+            idToken = result.idToken,
+            accessToken = null,
             displayName = result.displayName,
             photoUrl = result.photoUrl,
+        )
+    }
+
+    // The Authorization API does not go through the Credential Manager provider, so it still
+    // works on devices where that provider is missing or disabled.
+    val scopes = (BASIC_PROFILE_SCOPES + provider.scopes).distinct().map { Scope(it) }
+    val outcome = authorizationFallback { authorizationProvider.requestAccessToken(context, scopes) }
+    when (outcome) {
+        is AuthProvider.Google.AuthorizationOutcome.Authorized -> accessTokenCredential(outcome.accessToken)
+        is AuthProvider.Google.AuthorizationOutcome.NeedsResolution -> {
+            authorizationFallback {
+                checkNotNull(launchAuthorization) {
+                    "No activity result launcher for the Google authorization screen"
+                }.invoke(outcome.pendingIntent)
+            }
+            null
+        }
+    }
+}
+
+/**
+ * Finishes the sign-in [signInWithGoogle] started, from the result of the Authorization API's
+ * account or consent screen. Dismissing that screen emits [AuthState.Cancelled], the same as
+ * dismissing the Credential Manager sheet.
+ */
+internal suspend fun AuthFlowScope.completeGoogleAuthorization(
+    context: Context,
+    provider: AuthProvider.Google,
+    data: Intent?,
+    authorizationProvider: AuthProvider.Google.AuthorizationProvider = AuthProvider.Google.DefaultAuthorizationProvider(),
+) = googleSignIn(context, provider) {
+    emit(AuthState.Loading(config.stringProvider.loadingSigningInWithGoogle))
+    val accessToken = authorizationFallback {
+        authorizationProvider.accessTokenFromResult(context, data)
+    }
+    if (accessToken == null) emit(AuthState.Cancelled)
+    accessToken?.let { accessTokenCredential(it) }
+}
+
+private val BASIC_PROFILE_SCOPES = listOf("openid", "email", "profile")
+
+private class GoogleTokens(
+    val credential: AuthCredential,
+    val idToken: String?,
+    val accessToken: String?,
+    val displayName: String?,
+    val photoUrl: Uri?,
+)
+
+/** The Authorization API returns no ID token and no profile, only the access token. */
+private fun accessTokenCredential(accessToken: String) = GoogleTokens(
+    credential = GoogleAuthProvider.getCredential(null, accessToken),
+    idToken = null,
+    accessToken = accessToken,
+    displayName = null,
+    photoUrl = null,
+)
+
+/**
+ * Runs an Authorization API step of the fallback. Its failures are logged here because the
+ * message shown to the user deliberately says nothing about the cause.
+ */
+private inline fun <T> AuthFlowScope.authorizationFallback(block: () -> T): T = try {
+    block()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    Log.w("GoogleAuthProvider", "Authorization API fallback failed", e)
+    throw if (e is ApiException && e.statusCode == CommonStatusCodes.NETWORK_ERROR) {
+        AuthException.NetworkException(config.stringProvider.networkErrorRecoveryMessage, e)
+    } else {
+        AuthException.UnknownException("Google sign-in isn't available on this device.", e)
+    }
+}
+
+/**
+ * Signs in with the tokens [obtainTokens] returns and records the outcome. A null return means
+ * there is nothing to sign in with yet, or any more, and the caller has already emitted the state
+ * that says so.
+ */
+private suspend fun AuthFlowScope.googleSignIn(
+    context: Context,
+    provider: AuthProvider.Google,
+    obtainTokens: suspend () -> GoogleTokens?,
+) {
+    var tokens: GoogleTokens? = null
+    try {
+        tokens = obtainTokens() ?: return
+
+        signInAndLinkWithCredential(
+            credential = tokens.credential,
+            provider = provider,
+            displayName = tokens.displayName,
+            photoUrl = tokens.photoUrl,
         )
 
         // Save sign-in preference for "Continue as..." feature
@@ -160,13 +292,14 @@ internal suspend fun AuthFlowScope.signInWithGoogle(
             android.util.Log.w("GoogleAuthProvider", "Failed to save sign-in preference", e)
         }
     } catch (e: AuthException.AccountLinkingRequiredException) {
-        // Account collision occurred - save Facebook credential for linking after email link sign-in
-        // This happens when a user tries to sign in with Facebook but an email link account exists
+        // Account collision occurred - save the Google credential for linking after email link
+        // sign-in. This happens when a user tries to sign in with Google but an email link
+        // account exists.
         EmailLinkPersistenceManager.default.saveCredentialForLinking(
             context = context,
             providerType = provider.providerId,
-            idToken = idTokenFromResult,
-            accessToken = null
+            idToken = tokens?.idToken,
+            accessToken = tokens?.accessToken
         )
 
         // Re-throw to let UI handle the account linking flow

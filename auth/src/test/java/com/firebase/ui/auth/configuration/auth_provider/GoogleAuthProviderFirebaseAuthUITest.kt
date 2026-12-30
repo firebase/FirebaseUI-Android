@@ -15,7 +15,9 @@
 package com.firebase.ui.auth.configuration.auth_provider
 
 import com.firebase.ui.auth.flowScope
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.util.Log
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.core.net.toUri
@@ -30,7 +32,10 @@ import com.firebase.ui.auth.configuration.authUIConfiguration
 import com.firebase.ui.auth.configuration.string_provider.AuthUIStringProvider
 import com.firebase.ui.auth.configuration.string_provider.DefaultAuthUIStringProvider
 import com.firebase.ui.auth.recordingScope
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
+import com.google.android.gms.common.api.Status
 import com.google.android.gms.tasks.TaskCompletionSource
 import com.google.common.truth.Truth.assertThat
 import com.google.firebase.FirebaseApp
@@ -55,6 +60,7 @@ import org.mockito.Mockito.verify
 import org.mockito.Mockito.`when`
 import org.mockito.MockitoAnnotations
 import org.mockito.kotlin.any
+import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argumentCaptor
 import org.mockito.kotlin.doAnswer
 import org.mockito.kotlin.eq
@@ -448,7 +454,7 @@ class GoogleAuthProviderFirebaseAuthUITest {
     }
 
     @Test
-    fun `Sign in with Google when both credential attempts throw NoCredentialException logs diagnostic warning`() = runTest {
+    fun `Sign in with Google when Credential Manager and the Authorization API both fail logs diagnostic warning`() = runTest {
         ShadowLog.clear()
         val noCredentialException = NoCredentialException("No credential available")
 
@@ -471,6 +477,8 @@ class GoogleAuthProviderFirebaseAuthUITest {
                 autoSelectEnabled = eq(false)
             )
         ).thenAnswer { throw noCredentialException }
+        whenever(mockAuthorizationProvider.requestAccessToken(any(), any()))
+            .thenAnswer { throw IllegalStateException("Authorization API unavailable") }
 
         val instance = FirebaseAuthUI.create(firebaseApp, mockFirebaseAuth)
         val googleProvider = AuthProvider.Google(
@@ -493,9 +501,10 @@ class GoogleAuthProviderFirebaseAuthUITest {
             )
             throw AssertionError("Expected exception to be thrown")
         } catch (e: AuthException) {
-            // User-facing message stays generic - never mentions Firebase Console/SHA-1
+            // User-facing message stays generic - never mentions Firebase Console/SHA-1,
+            // and does not claim the device has no account, which this path cannot know
             assertThat(e).isInstanceOf(AuthException.UnknownException::class.java)
-            assertThat(e.message).contains("No Google accounts available")
+            assertThat(e.message).contains("Google sign-in isn't available")
         }
 
         // Diagnostic detail goes to Logcat only, for developers
@@ -503,6 +512,230 @@ class GoogleAuthProviderFirebaseAuthUITest {
             it.type == Log.WARN && it.tag == "GoogleAuthProvider" && it.msg.contains("SHA-1")
         }
         assertThat(diagnosticLog).isNotNull()
+        // The fallback's own failure is logged too: the user-facing message hides the cause
+        val fallbackLog = ShadowLog.getLogs().firstOrNull {
+            it.type == Log.WARN && it.tag == "GoogleAuthProvider" &&
+                it.msg.contains("Authorization API fallback failed")
+        }
+        assertThat(fallbackLog?.throwable).isInstanceOf(IllegalStateException::class.java)
+    }
+
+    // =============================================================================================
+    // signInWithGoogle - Authorization API fallback
+    // =============================================================================================
+
+    private suspend fun stubNoCredentialFromCredentialManager() {
+        whenever(
+            mockCredentialManagerProvider.getGoogleCredential(
+                context = any(),
+                credentialManager = any<CredentialManager>(),
+                serverClientId = any(),
+                filterByAuthorizedAccounts = any(),
+                autoSelectEnabled = any()
+            )
+        ).thenAnswer { throw NoCredentialException("No credentials available") }
+    }
+
+    private fun stubFirebaseSignInSucceeds() {
+        val mockAuthResult = mock(AuthResult::class.java)
+        `when`(mockAuthResult.user).thenReturn(mock(FirebaseUser::class.java))
+        val taskCompletionSource = TaskCompletionSource<AuthResult>()
+        taskCompletionSource.setResult(mockAuthResult)
+        whenever(mockFirebaseAuth.signInWithCredential(any()))
+            .thenReturn(taskCompletionSource.task)
+        `when`(mockFirebaseAuth.currentUser).thenReturn(null)
+    }
+
+    private fun googleFlow(
+        googleProvider: AuthProvider.Google = AuthProvider.Google(
+            serverClientId = "test-client-id",
+            scopes = emptyList()
+        ),
+    ): Triple<FirebaseAuthUI, com.firebase.ui.auth.AuthFlowScope, AuthProvider.Google> {
+        val instance = FirebaseAuthUI.create(firebaseApp, mockFirebaseAuth)
+        val config = authUIConfiguration {
+            context = applicationContext
+            providers {
+                provider(googleProvider)
+            }
+        }
+        return Triple(instance, instance.flowScope(config), googleProvider)
+    }
+
+    /** The credential's tokens have no public accessor, so look for the token in its fields. */
+    private fun AuthCredential.carries(token: String): Boolean =
+        javaClass.declaredFields.any { field ->
+            field.isAccessible = true
+            field.get(this) == token
+        }
+
+    @Test
+    fun `Sign in with Google falls back to the Authorization API when Credential Manager returns no credential`() = runTest {
+        stubNoCredentialFromCredentialManager()
+        whenever(mockAuthorizationProvider.requestAccessToken(any(), any()))
+            .thenReturn(AuthProvider.Google.AuthorizationOutcome.Authorized("test-access-token"))
+        stubFirebaseSignInSucceeds()
+        val (_, flow, googleProvider) = googleFlow(
+            AuthProvider.Google(
+                serverClientId = "test-client-id",
+                scopes = listOf("https://www.googleapis.com/auth/drive.file")
+            )
+        )
+
+        flow.signInWithGoogle(
+            context = applicationContext,
+            provider = googleProvider,
+            authorizationProvider = mockAuthorizationProvider,
+            credentialManagerProvider = mockCredentialManagerProvider
+        )
+
+        val credential = argumentCaptor<AuthCredential>()
+        verify(mockFirebaseAuth).signInWithCredential(credential.capture())
+        assertThat(credential.firstValue.provider).isEqualTo("google.com")
+        assertThat(credential.firstValue.carries("test-access-token")).isTrue()
+        assertThat(credential.firstValue.carries("some-other-token")).isFalse()
+
+        // Basic profile scopes sign the user in; the configured ones ride along
+        val scopes = argumentCaptor<List<Scope>>()
+        verify(mockAuthorizationProvider).requestAccessToken(any(), scopes.capture())
+        assertThat(scopes.firstValue.map { it.scopeUri }).containsExactly(
+            "openid", "email", "profile", "https://www.googleapis.com/auth/drive.file"
+        )
+    }
+
+    @Test
+    fun `Sign in with Google hands the Authorization API screen to the launcher and stays loading`() = runTest {
+        stubNoCredentialFromCredentialManager()
+        val pendingIntent = PendingIntent.getActivity(
+            applicationContext, 0, Intent(), PendingIntent.FLAG_IMMUTABLE
+        )
+        whenever(mockAuthorizationProvider.requestAccessToken(any(), any()))
+            .thenReturn(AuthProvider.Google.AuthorizationOutcome.NeedsResolution(pendingIntent))
+        val (instance, flow, googleProvider) = googleFlow()
+        val launched = mutableListOf<PendingIntent>()
+
+        flow.signInWithGoogle(
+            context = applicationContext,
+            provider = googleProvider,
+            authorizationProvider = mockAuthorizationProvider,
+            credentialManagerProvider = mockCredentialManagerProvider,
+            launchAuthorization = { launched += it }
+        )
+
+        assertThat(launched).containsExactly(pendingIntent)
+        assertThat(instance.authStateFlow().first()).isInstanceOf(AuthState.Loading::class.java)
+        verify(mockFirebaseAuth, never()).signInWithCredential(any())
+    }
+
+    @Test
+    fun `Sign in with Google reports unavailable when the Authorization API screen cannot be launched`() = runTest {
+        stubNoCredentialFromCredentialManager()
+        val pendingIntent = PendingIntent.getActivity(
+            applicationContext, 0, Intent(), PendingIntent.FLAG_IMMUTABLE
+        )
+        whenever(mockAuthorizationProvider.requestAccessToken(any(), any()))
+            .thenReturn(AuthProvider.Google.AuthorizationOutcome.NeedsResolution(pendingIntent))
+        val (_, flow, googleProvider) = googleFlow()
+
+        try {
+            flow.signInWithGoogle(
+                context = applicationContext,
+                provider = googleProvider,
+                authorizationProvider = mockAuthorizationProvider,
+                credentialManagerProvider = mockCredentialManagerProvider
+            )
+            throw AssertionError("Expected exception to be thrown")
+        } catch (e: AuthException) {
+            assertThat(e).isInstanceOf(AuthException.UnknownException::class.java)
+            assertThat(e.message).contains("Google sign-in isn't available")
+        }
+    }
+
+    @Test
+    fun `Sign in with Google reports a network error from the Authorization API as one`() = runTest {
+        stubNoCredentialFromCredentialManager()
+        whenever(mockAuthorizationProvider.requestAccessToken(any(), any()))
+            .thenAnswer { throw ApiException(Status(CommonStatusCodes.NETWORK_ERROR)) }
+        val (_, flow, googleProvider) = googleFlow()
+
+        try {
+            flow.signInWithGoogle(
+                context = applicationContext,
+                provider = googleProvider,
+                authorizationProvider = mockAuthorizationProvider,
+                credentialManagerProvider = mockCredentialManagerProvider
+            )
+            throw AssertionError("Expected exception to be thrown")
+        } catch (e: AuthException) {
+            assertThat(e).isInstanceOf(AuthException.NetworkException::class.java)
+        }
+    }
+
+    @Test
+    fun `completeGoogleAuthorization signs in with the access token from the screen's result`() = runTest {
+        val data = Intent()
+        whenever(mockAuthorizationProvider.accessTokenFromResult(any(), anyOrNull()))
+            .thenReturn("test-access-token")
+        stubFirebaseSignInSucceeds()
+        val (_, flow, googleProvider) = googleFlow()
+
+        flow.completeGoogleAuthorization(
+            context = applicationContext,
+            provider = googleProvider,
+            data = data,
+            authorizationProvider = mockAuthorizationProvider
+        )
+
+        verify(mockAuthorizationProvider).accessTokenFromResult(any(), eq(data))
+        val credential = argumentCaptor<AuthCredential>()
+        verify(mockFirebaseAuth).signInWithCredential(credential.capture())
+        assertThat(credential.firstValue.carries("test-access-token")).isTrue()
+    }
+
+    @Test
+    fun `completeGoogleAuthorization emits Cancelled when the screen was dismissed`() = runTest {
+        whenever(mockAuthorizationProvider.accessTokenFromResult(any(), anyOrNull()))
+            .thenReturn(null)
+        val (instance, flow, googleProvider) = googleFlow()
+
+        flow.completeGoogleAuthorization(
+            context = applicationContext,
+            provider = googleProvider,
+            data = null,
+            authorizationProvider = mockAuthorizationProvider
+        )
+
+        assertThat(instance.authStateFlow().first { it !is AuthState.Loading })
+            .isEqualTo(AuthState.Cancelled)
+        verify(mockFirebaseAuth, never()).signInWithCredential(any())
+    }
+
+    @Test
+    fun `completeGoogleAuthorization reports a failed screen as an error, not a cancel`() = runTest {
+        whenever(mockAuthorizationProvider.accessTokenFromResult(any(), anyOrNull()))
+            .thenAnswer { throw ApiException(Status(CommonStatusCodes.DEVELOPER_ERROR)) }
+        val (_, flow, googleProvider) = googleFlow()
+
+        try {
+            flow.completeGoogleAuthorization(
+                context = applicationContext,
+                provider = googleProvider,
+                data = Intent(),
+                authorizationProvider = mockAuthorizationProvider
+            )
+            throw AssertionError("Expected exception to be thrown")
+        } catch (e: AuthException) {
+            assertThat(e).isInstanceOf(AuthException.UnknownException::class.java)
+            assertThat(e.cause).isInstanceOf(ApiException::class.java)
+        }
+    }
+
+    @Test
+    fun `DefaultAuthorizationProvider treats a result with no intent as a dismissal`() {
+        val accessToken = AuthProvider.Google.DefaultAuthorizationProvider()
+            .accessTokenFromResult(applicationContext, null)
+
+        assertThat(accessToken).isNull()
     }
 
     @Test

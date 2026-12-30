@@ -15,7 +15,9 @@
 package com.firebase.ui.auth.configuration.auth_provider
 
 import android.app.Activity
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import android.util.Log
 import androidx.annotation.RestrictTo
@@ -36,7 +38,10 @@ import com.firebase.ui.auth.util.PhoneNumberUtils
 import com.firebase.ui.auth.util.Preconditions
 import com.firebase.ui.auth.util.ProviderAvailability
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
+import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.Identity
+import com.google.android.gms.common.api.ApiException
+import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -560,6 +565,27 @@ abstract class AuthProvider(open val providerId: String, open val providerName: 
          */
         internal interface AuthorizationProvider {
             suspend fun authorize(context: Context, scopes: List<Scope>)
+
+            /**
+             * Asks the Authorization API, which does not go through the Credential Manager
+             * provider, for a Google access token covering [scopes].
+             */
+            suspend fun requestAccessToken(context: Context, scopes: List<Scope>): AuthorizationOutcome
+
+            /**
+             * Reads the access token from the result of launching
+             * [AuthorizationOutcome.NeedsResolution.pendingIntent]. Null when the user dismissed
+             * that screen.
+             */
+            fun accessTokenFromResult(context: Context, data: Intent?): String?
+        }
+
+        /** What [AuthorizationProvider.requestAccessToken] came back with. */
+        internal sealed interface AuthorizationOutcome {
+            data class Authorized(val accessToken: String) : AuthorizationOutcome
+
+            /** The user has to pick an account or consent first, on [pendingIntent]'s screen. */
+            data class NeedsResolution(val pendingIntent: PendingIntent) : AuthorizationOutcome
         }
 
         /**
@@ -576,6 +602,37 @@ abstract class AuthProvider(open val providerId: String, open val providerName: 
                     .authorize(authorizationRequest)
                     .await()
             }
+
+            override suspend fun requestAccessToken(
+                context: Context,
+                scopes: List<Scope>,
+            ): AuthorizationOutcome {
+                val request = AuthorizationRequest.builder()
+                    .setRequestedScopes(scopes)
+                    .build()
+                val result = Identity.getAuthorizationClient(context).authorize(request).await()
+                val pendingIntent = result.pendingIntent
+                return if (pendingIntent != null) {
+                    AuthorizationOutcome.NeedsResolution(pendingIntent)
+                } else {
+                    AuthorizationOutcome.Authorized(result.requireAccessToken())
+                }
+            }
+
+            override fun accessTokenFromResult(context: Context, data: Intent?): String? {
+                // Backing out of the screen delivers no intent at all.
+                if (data == null) return null
+                return try {
+                    Identity.getAuthorizationClient(context)
+                        .getAuthorizationResultFromIntent(data)
+                        .requireAccessToken()
+                } catch (e: ApiException) {
+                    if (e.statusCode == CommonStatusCodes.CANCELED) null else throw e
+                }
+            }
+
+            private fun AuthorizationResult.requireAccessToken(): String =
+                accessToken ?: throw IllegalStateException("Google authorization returned no access token")
         }
 
         /**
