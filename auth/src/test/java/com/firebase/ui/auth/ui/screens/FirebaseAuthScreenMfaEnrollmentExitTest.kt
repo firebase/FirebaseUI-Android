@@ -30,15 +30,23 @@ import com.firebase.ui.auth.mfa.MfaEnrollmentContentState
 import com.firebase.ui.auth.mfa.MfaEnrollmentStep
 import com.google.android.gms.tasks.Task
 import com.google.android.gms.tasks.Tasks
+import com.google.common.truth.Truth.assertThat
 import com.google.firebase.FirebaseApp
 import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.MultiFactor
 import com.google.firebase.auth.MultiFactorSession
 import com.google.firebase.auth.TotpMultiFactorAssertion
 import com.google.firebase.auth.TotpMultiFactorGenerator
 import com.google.firebase.auth.TotpSecret as FirebaseTotpSecret
+import com.google.firebase.auth.UserInfo
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
@@ -164,6 +172,49 @@ class FirebaseAuthScreenMfaEnrollmentExitTest {
 
             assertNoStepShown()
             composeTestRule.onNodeWithTag(AUTHENTICATED_TAG).assertIsDisplayed()
+        }
+    }
+
+    /**
+     * `withReauth` retracts the failed attempt's Loading, which re-asserts the signed-in session.
+     * That is not a sign-in, and must not reset the stack off the flow the user is in.
+     */
+    @Test
+    fun `raising a reauthentication does not leave the enrolment flow`() {
+        val passwordInfo = mock(UserInfo::class.java)
+        `when`(passwordInfo.providerId).thenReturn("password")
+        `when`(mockUser.providerData).thenReturn(listOf(passwordInfo))
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val callerScope = CoroutineScope(Dispatchers.Main.immediate)
+        val firebaseAnswer = CompletableDeferred<Unit>()
+
+        startSignedIn()
+        enterEnrollment()
+
+        try {
+            runOnIdle {
+                callerScope.launch {
+                    runCatching {
+                        authUI.withReauth(context) {
+                            authUI.updateAuthState(AuthState.Loading("Enrolling"))
+                            // Suspends like the network call it stands for, so the screen
+                            // observes the Loading before it is retracted.
+                            firebaseAnswer.await()
+                            throw FirebaseAuthRecentLoginRequiredException(
+                                "ERROR_REQUIRES_RECENT_LOGIN", "Recent login required"
+                            )
+                        }
+                    }
+                }
+            }
+            composeTestRule.waitForIdle()
+            runOnIdle { firebaseAnswer.complete(Unit) }
+            composeTestRule.waitForIdle()
+
+            assertThat(authUI.pendingReauth.value).isNotNull()
+            composeTestRule.onNodeWithTag(stepTag(MfaEnrollmentStep.SelectFactor)).assertExists()
+        } finally {
+            callerScope.cancel()
         }
     }
 

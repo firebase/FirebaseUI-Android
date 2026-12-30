@@ -45,10 +45,14 @@ internal class ReauthFlowState internal constructor(
     /**
      * Drops the request and tells its awaiting caller whether to retry. Every way a request ends
      * comes through here, so no caller is left suspended.
+     *
+     * [beforeCallerResumes] runs between the two: a caller on an immediate dispatcher resumes
+     * inside this call, so anything it must be able to overwrite has to be published first.
      */
-    fun finish(retryOperation: Boolean) {
+    fun finish(retryOperation: Boolean, beforeCallerResumes: () -> Unit = {}) {
         val request = phaseState.value?.request
         phaseState.value = null
+        beforeCallerResumes()
         if (retryOperation) request?.resolve() else request?.decline()
     }
 
