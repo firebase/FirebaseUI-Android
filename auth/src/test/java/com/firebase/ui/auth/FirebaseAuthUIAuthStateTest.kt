@@ -729,6 +729,34 @@ class FirebaseAuthUIAuthStateTest {
         call.join()
     }
 
+    /**
+     * The attempt that needed a recent login is over, so its Loading must not be what collectors
+     * (and the screen's loading dialog) keep seeing for as long as the user takes to reauthenticate.
+     */
+    @Test
+    fun `withReauth() retracts the failed attempt's Loading when it raises the request`() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        `when`(mockFirebaseAuth.currentUser).thenReturn(mockFirebaseUser)
+
+        val call = launch {
+            runCatching {
+                authUI.withReauth(context) {
+                    authUI.updateAuthState(AuthState.Loading("Deleting account"))
+                    throw FirebaseAuthRecentLoginRequiredException(
+                        "ERROR_REQUIRES_RECENT_LOGIN", "Recent login required"
+                    )
+                }
+            }
+        }
+        runCurrent()
+
+        val state = requireNotNull(authUI.pendingReauth.value)
+        assertThat(authUI.authStateFlow().first()).isNotInstanceOf(AuthState.Loading::class.java)
+
+        state.request.decline()
+        call.join()
+    }
+
     @Test
     fun `withReauth() re-runs the operation when its request resolves to a retry`() = runTest {
         val context = ApplicationProvider.getApplicationContext<Context>()

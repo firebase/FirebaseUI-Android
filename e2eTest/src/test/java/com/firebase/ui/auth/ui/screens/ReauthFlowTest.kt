@@ -12,6 +12,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -21,6 +22,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.firebase.ui.auth.AuthState
 import com.firebase.ui.auth.FirebaseAuthUI
+import com.firebase.ui.auth.R
 import com.firebase.ui.auth.configuration.authUIConfiguration
 import com.firebase.ui.auth.configuration.auth_provider.AuthProvider
 import com.firebase.ui.auth.configuration.string_provider.DefaultAuthUIStringProvider
@@ -1007,6 +1009,127 @@ class ReauthFlowTest {
         }
         assertThat(signInAfterDelete.isFailure).isTrue()
         assertThat(signInAfterDelete.getOrNull()?.user?.uid).isNotEqualTo(uid)
+    }
+
+    /**
+     * Regression test for https://github.com/firebase/FirebaseUI-Android/issues/2585.
+     *
+     * [FirebaseAuthUI.delete] publishes [AuthState.Loading] before Firebase answers that a recent
+     * login is required. That loading state, and the dialog it drives, must end when the
+     * reauthentication is raised: left up, the dialog ended in front of the reauthentication sheet
+     * once the screen was recreated, and nothing could dismiss it.
+     *
+     * The operation has the shape of `delete()`, with the "recent login required" answer simulated
+     * because the Auth emulator never gives it. It runs on [reauthScope], which outlives the
+     * composition the way a `viewModelScope` caller does. Recreation is emulated by disposing and
+     * restoring the composition.
+     */
+    @Test
+    fun `loading dialog ends when reauthentication is raised and stays gone across recreation`() {
+        val email = "reauth-recreate-${System.currentTimeMillis()}@example.com"
+        val password = "test123"
+
+        val user = ensureFreshUser(authUI, email, password)
+        requireNotNull(user) { "Failed to create user" }
+
+        try {
+            verifyEmailInEmulator(authUI, emulatorApi, user)
+        } catch (e: Exception) {
+            Assume.assumeTrue(
+                "Skipping: Firebase Auth Emulator OOB codes not available. Error: ${e.message}",
+                false
+            )
+        }
+
+        // Already signed in, so the host screen shows no email form of its own.
+        requireNotNull(authUI.auth.currentUser) { "User must be signed in" }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val deletingMessage = applicationContext.getString(R.string.fui_loading_deleting_account)
+        val firebaseAnswers = listOf(CompletableDeferred<Unit>(), CompletableDeferred<Unit>())
+        var attempts = 0
+        var retried = false
+
+        val configuration = authUIConfiguration {
+            context = applicationContext
+            providers {
+                provider(
+                    AuthProvider.Email(
+                        emailLinkActionCodeSettings = null,
+                        passwordValidationRules = emptyList()
+                    )
+                )
+            }
+            isCredentialManagerEnabled = false
+        }
+
+        val restorationTester = StateRestorationTester(composeAndroidTestRule)
+        restorationTester.setContent {
+            CompositionLocalProvider(
+                LocalAuthUIStringProvider provides DefaultAuthUIStringProvider(applicationContext)
+            ) {
+                FirebaseAuthScreen(
+                    configuration = configuration,
+                    authUI = authUI,
+                    onSignInSuccess = {},
+                    onSignInFailure = {},
+                    onSignInCancelled = {},
+                ) { state, _ ->
+                    if (state is AuthState.Success) Text("AUTHENTICATED") else Text("NOT AUTHENTICATED")
+                }
+            }
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        fun awaitText(text: String, present: Boolean = true) {
+            composeAndroidTestRule.waitUntil(timeoutMillis = AUTH_STATE_WAIT_TIMEOUT_MS) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeAndroidTestRule.onAllNodesWithText(text)
+                    .fetchSemanticsNodes().isNotEmpty() == present
+            }
+        }
+
+        reauthScope.launch {
+            runCatching {
+                authUI.withReauth(applicationContext) {
+                    val attempt = attempts++
+                    authUI.updateAuthState(AuthState.Loading(deletingMessage))
+                    firebaseAnswers[attempt].await()
+                    if (attempt == 0) throw FirebaseAuthRecentLoginRequiredException(
+                        "ERROR_REQUIRES_RECENT_LOGIN", "Recent login required"
+                    )
+                    retried = true
+                }
+            }
+        }
+
+        // The dialog is really up while the first attempt is in flight.
+        awaitText(deletingMessage)
+
+        firebaseAnswers[0].complete(Unit)
+        awaitText(stringProvider.passwordHint)
+        awaitText(deletingMessage, present = false)
+        // The signed-in screen is back behind the sheet, not a placeholder for a stale Loading.
+        composeAndroidTestRule.onAllNodesWithText("AUTHENTICATED").assertCountEquals(1)
+
+        restorationTester.emulateSavedInstanceStateRestore()
+
+        awaitText(stringProvider.passwordHint)
+        composeAndroidTestRule.onAllNodesWithText(deletingMessage).assertCountEquals(0)
+        composeAndroidTestRule.onAllNodesWithText("AUTHENTICATED").assertCountEquals(1)
+
+        // Reauthenticating on the restored sheet runs the operation again, loader and all.
+        composeAndroidTestRule.onNodeWithText(stringProvider.passwordHint)
+            .performScrollTo()
+            .performTextInput(password)
+        composeAndroidTestRule.onNodeWithText(stringProvider.signInDefault.uppercase())
+            .performScrollTo()
+            .performClick()
+
+        awaitText(deletingMessage)
+        firebaseAnswers[1].complete(Unit)
+        awaitText(deletingMessage, present = false)
+        assertThat(retried).isTrue()
     }
 
 }

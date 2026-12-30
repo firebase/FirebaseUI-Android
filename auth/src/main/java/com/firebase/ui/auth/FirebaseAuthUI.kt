@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.tasks.await
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
@@ -545,6 +546,9 @@ class FirebaseAuthUI private constructor(
             )
             // One at a time; the caller this displaces is told rather than left waiting.
             pendingReauth.getAndUpdate { required }?.request?.decline()
+            // The failed attempt's Loading must not outlive it: nothing runs again until the user
+            // has reauthenticated.
+            _authStateFlow.update { if (it is AuthState.Loading) AuthState.Idle else it }
             val retry = try {
                 resolver.await()
             } finally {

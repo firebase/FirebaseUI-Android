@@ -63,6 +63,7 @@ import com.google.firebase.FirebaseOptions
 import com.google.firebase.auth.AuthResult
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.MultiFactorAssertion
 import com.google.firebase.auth.MultiFactorResolver
@@ -71,6 +72,12 @@ import com.google.firebase.auth.TotpMultiFactorInfo
 import com.google.firebase.auth.UserInfo
 import kotlinx.coroutines.CompletableDeferred
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Before
 import org.junit.Rule
@@ -2115,6 +2122,119 @@ class FirebaseAuthScreenReauthContentStateTest {
         composeTestRule.waitForIdle()
 
         composeTestRule.onNodeWithTag("reauth_email").assertDoesNotExist()
+    }
+
+    /**
+     * The host loading dialog and the reauth sheet are separate windows, so the dialog is never
+     * composed beside the sheet whoever published the Loading (issue 2585). It is back as soon as
+     * the reauthentication is over.
+     */
+    @Test
+    fun `the host loading dialog is not shown beside the default reauth sheet`() {
+        val probe = ReauthScopeProbe()
+        val user = passwordOnlyUser("linked@example.com")
+        val signedInAuthUI = signedInAuthUI(user)
+        val runs = AtomicInteger(0)
+
+        composeTestRule.setContent {
+            FirebaseAuthScreen(
+                configuration = emailAndPhoneConfiguration(),
+                authUI = signedInAuthUI,
+                onSignInSuccess = {},
+                onSignInFailure = {},
+                onSignInCancelled = {},
+                emailContent = {
+                    probe.Capture()
+                    Text(text = "EMAIL", modifier = Modifier.testTag("reauth_email"))
+                },
+                authenticatedContent = { _, _ -> Text(text = "AUTHENTICATED") },
+            )
+        }
+
+        composeTestRule.runOnIdle {
+            signedInAuthUI.pendingReauth.value = retryingReauth(user) { runs.incrementAndGet() }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithTag("reauth_email").assertIsDisplayed()
+
+        composeTestRule.runOnIdle { signedInAuthUI.updateAuthState(AuthState.Loading("HOST_LOADING")) }
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodesWithText("HOST_LOADING").assertCountEquals(0)
+
+        composeTestRule.runOnIdle {
+            probe.emit(
+                AuthState.Success(result = null, user = user, reauthenticatedUid = user.uid)
+            )
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.waitUntil(timeoutMillis = 5_000) { runs.get() == 1 }
+        composeTestRule.onNodeWithTag("reauth_email").assertDoesNotExist()
+
+        composeTestRule.runOnIdle { signedInAuthUI.updateAuthState(AuthState.Loading("HOST_LOADING")) }
+        composeTestRule.waitForIdle()
+        composeTestRule.onAllNodesWithText("HOST_LOADING").assertCountEquals(1)
+    }
+
+    /**
+     * A caller on an immediate dispatcher resumes inside the screen's own hand-over, so a retry
+     * that never suspends has published its outcome before the hand-over returns. That outcome has
+     * to stand: a "retrying" Loading written over it would never be cleared.
+     */
+    @Test
+    fun `a retry that finishes at once leaves its outcome standing`() {
+        val probe = ReauthScopeProbe()
+        val user = passwordOnlyUser("linked@example.com")
+        val signedInAuthUI = signedInAuthUI(user)
+        val callerScope = CoroutineScope(Dispatchers.Main.immediate)
+        var attempts = 0
+
+        composeTestRule.setContent {
+            FirebaseAuthScreen(
+                configuration = emailAndPhoneConfiguration(),
+                authUI = signedInAuthUI,
+                onSignInSuccess = {},
+                onSignInFailure = {},
+                onSignInCancelled = {},
+                emailContent = {
+                    probe.Capture()
+                    Text(text = "EMAIL", modifier = Modifier.testTag("reauth_email"))
+                },
+                authenticatedContent = { _, _ -> Text(text = "AUTHENTICATED") },
+            )
+        }
+
+        try {
+            composeTestRule.runOnIdle {
+                callerScope.launch {
+                    runCatching {
+                        signedInAuthUI.withReauth(context) {
+                            if (attempts++ == 0) throw FirebaseAuthRecentLoginRequiredException(
+                                "ERROR_REQUIRES_RECENT_LOGIN", "Recent login required"
+                            )
+                        }
+                    }
+                }
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.onNodeWithTag("reauth_email").assertIsDisplayed()
+
+            composeTestRule.runOnIdle {
+                probe.emit(
+                    AuthState.Success(result = null, user = user, reauthenticatedUid = user.uid)
+                )
+            }
+            composeTestRule.waitForIdle()
+            composeTestRule.waitUntil(timeoutMillis = 5_000) { attempts == 2 }
+            composeTestRule.waitForIdle()
+
+            val settled = runBlocking { signedInAuthUI.authStateFlow().first() }
+            assertThat(settled).isNotInstanceOf(AuthState.Loading::class.java)
+            composeTestRule
+                .onAllNodesWithText(context.getString(R.string.fui_loading_reauth_retrying))
+                .assertCountEquals(0)
+        } finally {
+            callerScope.cancel()
+        }
     }
 
     /** A [FirebaseAuthUI] over a mocked, *signed-out* [FirebaseAuth]: `authStateFlow()` is Idle. */

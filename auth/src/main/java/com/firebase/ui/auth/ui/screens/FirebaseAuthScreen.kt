@@ -258,8 +258,7 @@ fun FirebaseAuthScreen(
         remember(authUI, clearReauthPresentation, reauthFlowState) {
             { terminal, retryOperation ->
                 clearReauthPresentation()
-                reauthFlowState.finish(retryOperation)
-                authUI.updateAuthState(terminal)
+                reauthFlowState.finish(retryOperation) { authUI.updateAuthState(terminal) }
             }
         }
     // A request that is never presented has no phase to end, so its caller is resolved directly.
@@ -667,7 +666,13 @@ fun FirebaseAuthScreen(
                 val ownsConfirmation = currentKey is AuthRoute.Email.EmailLinkSignIn ||
                         currentKey is AuthRoute.Email.ResetPassword
                 // A modal reauthentication owns the screen; Aborted is how the host is dismissed.
-                if (reauthFlowState.phase != null && state !is AuthState.Aborted) {
+                // A request whose caller still waits counts before it is accepted: `withReauth`
+                // retracts the failed attempt's Loading, and the session that re-asserts must
+                // not navigate. Read from the flow, which this effect can run ahead of.
+                val raised = authUI.pendingReauth.value?.request
+                val reauthOwnsScreen = reauthFlowState.phase != null ||
+                    (raised != null && raised.hasPendingOperation && raised.isResumable)
+                if (reauthOwnsScreen && state !is AuthState.Aborted) {
                     return@LaunchedEffect
                 }
 
@@ -868,7 +873,7 @@ fun FirebaseAuthScreen(
                 }
             }
 
-            // The slot owns the error and loading presentation while it is what is on screen.
+            // The slot owns the error presentation while it is what is on screen.
             val reauthSlotActive = reauthContent != null &&
                     reauthSurface != null &&
                     presentedReauth?.step is AuthRoute.MethodPicker
@@ -973,15 +978,11 @@ fun FirebaseAuthScreen(
 
             dialogController.CurrentDialog()
 
-            val loadingMessage = when (val state = authState) {
-                is AuthState.Loading -> state.message
-                is AuthState.Reauthentication.Authenticating -> state.message
-                else -> null
-            }
-            val isLoading = authState is AuthState.Loading ||
-                    authState is AuthState.Reauthentication.Authenticating
-            if (isLoading && !reauthSlotActive) {
-                LoadingDialog(loadingMessage ?: stringProvider.progressDialogLoading)
+            // Never beside a reauthentication: this dialog and the reauth sheet are separate
+            // windows, and after recreation this one ended up in front (issue 2585).
+            val hostLoading = authState as? AuthState.Loading
+            if (hostLoading != null && reauthState == null) {
+                LoadingDialog(hostLoading.message ?: stringProvider.progressDialogLoading)
             }
 
         }
