@@ -2,6 +2,8 @@ package com.firebase.ui.auth.ui.screens
 
 import android.content.Context
 import android.os.Looper
+import android.view.View
+import android.view.inspector.WindowInspector
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Column
 import androidx.compose.material3.Button
@@ -9,9 +11,14 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.junit4.StateRestorationTester
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
@@ -21,6 +28,7 @@ import androidx.compose.ui.test.performTextInput
 import androidx.test.core.app.ApplicationProvider
 import com.firebase.ui.auth.AuthState
 import com.firebase.ui.auth.FirebaseAuthUI
+import com.firebase.ui.auth.R
 import com.firebase.ui.auth.configuration.authUIConfiguration
 import com.firebase.ui.auth.configuration.auth_provider.AuthProvider
 import com.firebase.ui.auth.configuration.string_provider.DefaultAuthUIStringProvider
@@ -1007,6 +1015,122 @@ class ReauthFlowTest {
         }
         assertThat(signInAfterDelete.isFailure).isTrue()
         assertThat(signInAfterDelete.getOrNull()?.user?.uid).isNotEqualTo(uid)
+    }
+
+    /**
+     * Regression test for https://github.com/firebase/FirebaseUI-Android/issues/2585.
+     *
+     * [FirebaseAuthUI.delete] publishes [AuthState.Loading] before Firebase answers that a recent
+     * login is required, and that state stays published while the reauthentication sheet is up.
+     * The loading dialog it drives must never end up in front of the sheet: after the screen is
+     * recreated (a rotation) it used to, leaving the user behind a spinner that cannot be dismissed.
+     *
+     * The operation here has the shape of `delete()`, with the "recent login required" answer
+     * simulated because the Auth emulator never gives it. It runs on [reauthScope], which outlives
+     * the composition the way a `viewModelScope` caller does.
+     */
+    @Test
+    fun `loading dialog does not cover the reauth sheet after the screen is recreated`() {
+        val email = "reauth-recreate-${System.currentTimeMillis()}@example.com"
+        val password = "test123"
+
+        val user = ensureFreshUser(authUI, email, password)
+        requireNotNull(user) { "Failed to create user" }
+
+        try {
+            verifyEmailInEmulator(authUI, emulatorApi, user)
+        } catch (e: Exception) {
+            Assume.assumeTrue(
+                "Skipping: Firebase Auth Emulator OOB codes not available. Error: ${e.message}",
+                false
+            )
+        }
+
+        // Already signed in, so the host screen shows no email form of its own.
+        requireNotNull(authUI.auth.currentUser) { "User must be signed in" }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        val deletingMessage = applicationContext.getString(R.string.fui_loading_deleting_account)
+
+        val configuration = authUIConfiguration {
+            context = applicationContext
+            providers {
+                provider(
+                    AuthProvider.Email(
+                        emailLinkActionCodeSettings = null,
+                        passwordValidationRules = emptyList()
+                    )
+                )
+            }
+            isCredentialManagerEnabled = false
+        }
+
+        val restorationTester = StateRestorationTester(composeAndroidTestRule)
+        restorationTester.setContent {
+            CompositionLocalProvider(
+                LocalAuthUIStringProvider provides DefaultAuthUIStringProvider(applicationContext)
+            ) {
+                FirebaseAuthScreen(
+                    configuration = configuration,
+                    authUI = authUI,
+                    onSignInSuccess = {},
+                    onSignInFailure = {},
+                    onSignInCancelled = {},
+                ) { state, _ ->
+                    if (state is AuthState.Success) Text("AUTHENTICATED") else Text("NOT AUTHENTICATED")
+                }
+            }
+        }
+        shadowOf(Looper.getMainLooper()).idle()
+
+        reauthScope.launch {
+            runCatching {
+                authUI.withReauth(applicationContext) {
+                    authUI.updateAuthState(AuthState.Loading(deletingMessage))
+                    throw FirebaseAuthRecentLoginRequiredException(
+                        "ERROR_REQUIRES_RECENT_LOGIN", "Recent login required"
+                    )
+                }
+            }
+        }
+
+        fun awaitReauthSheet() {
+            shadowOf(Looper.getMainLooper()).idle()
+            composeAndroidTestRule.waitUntil(timeoutMillis = AUTH_STATE_WAIT_TIMEOUT_MS) {
+                shadowOf(Looper.getMainLooper()).idle()
+                composeAndroidTestRule.onAllNodesWithText(stringProvider.passwordHint)
+                    .fetchSemanticsNodes().isNotEmpty()
+            }
+        }
+
+        awaitReauthSheet()
+        assertThat(windowsInFrontOf(stringProvider.passwordHint)).doesNotContain(deletingMessage)
+
+        restorationTester.emulateSavedInstanceStateRestore()
+
+        awaitReauthSheet()
+        assertThat(windowsInFrontOf(stringProvider.passwordHint)).doesNotContain(deletingMessage)
+    }
+
+    /**
+     * Every text shown by a window stacked above the one showing [anchorText]. Semantics lookups
+     * ignore stacking, so this is what tells a dialog under the sheet from one covering it.
+     */
+    private fun windowsInFrontOf(anchorText: String): List<String> {
+        composeAndroidTestRule.waitForIdle()
+        val stackingOrder = WindowInspector.getGlobalWindowViews()
+        val windows = composeAndroidTestRule.onAllNodes(isRoot()).fetchSemanticsNodes().map { root ->
+            val texts = mutableListOf<String>()
+            fun collect(node: SemanticsNode) {
+                node.config.getOrNull(SemanticsProperties.Text)?.forEach { texts += it.text }
+                node.children.forEach(::collect)
+            }
+            collect(root)
+            stackingOrder.indexOf((root.root as View).rootView) to texts
+        }
+        val anchor = windows.filter { anchorText in it.second }.maxOfOrNull { it.first }
+            ?: error("No window shows \"$anchorText\"")
+        return windows.filter { it.first > anchor }.flatMap { it.second }
     }
 
 }

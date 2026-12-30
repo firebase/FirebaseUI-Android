@@ -980,7 +980,11 @@ fun FirebaseAuthScreen(
             }
             val isLoading = authState is AuthState.Loading ||
                     authState is AuthState.Reauthentication.Authenticating
-            if (isLoading && !reauthSlotActive) {
+            // A Loading still held while a reauthentication is outstanding belongs to the
+            // operation that raised it. The reauthentication shows its own progress, and this
+            // dialog would otherwise sit in the same window stack as its sheet (issue 2585).
+            val reauthOutstanding = reauthState != null || pendingReauth != null
+            if (isLoading && !reauthOutstanding) {
                 LoadingDialog(loadingMessage ?: stringProvider.progressDialogLoading)
             }
 
