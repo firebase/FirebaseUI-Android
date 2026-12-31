@@ -214,8 +214,12 @@ internal suspend fun AuthFlowScope.completeGoogleAuthorization(
     val accessToken = authorizationFallback {
         authorizationProvider.accessTokenFromResult(context, data)
     }
-    if (accessToken == null) emit(AuthState.Cancelled)
-    accessToken?.let { accessTokenCredential(it) }
+    if (accessToken == null) {
+        emit(AuthState.Cancelled)
+        null
+    } else {
+        accessTokenCredential(accessToken)
+    }
 }
 
 private val BASIC_PROFILE_SCOPES = listOf("openid", "email", "profile")
